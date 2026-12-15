@@ -1,0 +1,129 @@
+name: Ubuntu AppImage GUI smoke test
+
+on:
+  push:
+    branches:
+      - test/ubuntu-desktop-smoke
+    paths:
+      - .github/workflows/ubuntu-appimage-smoke.yml
+  workflow_dispatch:
+    inputs:
+      baseline_run_id:
+        description: Successful Ubuntu Desktop baseline run ID
+        required: true
+        default: '49444790894'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  gui-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Download existing Ubuntu test package
+        uses: actions/download-artifact@v4
+        with:
+          name: ubuntu-24.04-x64-unsigned
+          run-id: ${{ inputs.baseline_run_id || '49444790894' }}
+          github-token: ${{ github.token }}
+          path: appimage
+
+      - name: Verify package
+        shell: bash
+        run: |
+          cd appimage
+          sha256sum -c SHA256SUMS
+          chmod +x -- *.AppImage
+          file -- *.AppImage
+
+      - name: Prepare isolated X11 test environment
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth openbox wmctrl scrot dbus-x11 libfuse2t64 libgtk-3-0t64 libnss3 libasound2t64 libgbm1
+          mkdir -p diagnostics
+
+      - name: Start AppImage and verify visible desktop window
+        shell: bash
+        run: |
+          set -euo pipefail
+          appimage="$(realpath "$(find appimage -maxdepth 1 -type f -name '*.AppImage' -print -quit)")"
+          diag="$(realpath diagnostics)"
+          work="$(mktemp -d "$RUNNER_TEMP/dsh-gui-smoke.XXXXXX")"
+          mkdir -p "$work"/{home,config,cache,data,state,runtime,dsh}
+          chmod 700 "$work/runtime"
+          export HOME="$work/home"
+          export XDG_CONFIG_HOME="$work/config"
+          export XDG_CACHE_HOME="$work/cache"
+          export XDG_DATA_HOME="$work/data"
+          export XDG_STATE_HOME="$work/state"
+          export XDG_RUNTIME_DIR="$work/runtime"
+          export DSH_HOME="$work/dsh"
+          export appimage diag
+          # Extraction mode does not require a FUSE mount. Electron's normal sandbox remains enabled.
+          timeout 150s xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- bash -s <<'SCRIPT'
+          set -euo pipefail
+          openbox >"$diag/openbox.log" 2>&1 &
+          wm_pid=$!
+          app_pid=''
+          cleanup() {
+            if [[ -n "$app_pid" ]]; then
+              kill -- "-$app_pid" 2>/dev/null || true
+            fi
+            kill "$wm_pid" 2>/dev/null || true
+            if [[ -f "$diag/desktop.raw.log" ]]; then
+              sed -E 's/([?&]token=)[^&[:space:]"]+/\1[redacted]/g' "$diag/desktop.raw.log" >"$diag/desktop.log"
+              rm -f "$diag/desktop.raw.log"
+            fi
+          }
+          trap cleanup EXIT
+          for i in {1..20}; do
+            wmctrl -m >/dev/null 2>&1 && break
+            sleep 1
+          done
+          setsid env APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" >"$diag/desktop.raw.log" 2>&1 &
+          app_pid=$!
+          find_window() {
+            wmctrl -lpG | awk '$6 >= 400 && $7 >= 300 && tolower($0) ~ /deepseek|harness/ {print $1; exit}'
+          }
+          window=''
+          for i in {1..100}; do
+            wmctrl -lpG >"$diag/windows.txt"
+            window="$(find_window)"
+            [[ -n "$window" ]] && break
+            if ! kill -0 "$app_pid" 2>/dev/null; then
+              echo "::error::AppImage exited before a desktop window appeared"
+              exit 1
+            fi
+            sleep 1
+          done
+          if [[ -z "$window" ]]; then
+            scrot -z "$diag/window.png" || true
+            echo "::error::No identifiable DeepSeek Harness desktop window"
+            exit 1
+          fi
+          sleep 10
+          wmctrl -lpG >"$diag/windows.txt"
+          if [[ "$(find_window)" != "$window" ]]; then
+            echo "::error::Desktop window did not remain visible"
+            exit 1
+          fi
+          scrot -z "$diag/window.png"
+          echo "PASS: identifiable desktop window remained visible for 10 seconds"
+          cat "$diag/windows.txt"
+          SCRIPT
+
+      - name: Upload GUI diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-appimage-gui-diagnostics
+          path: |
+            diagnostics/windows.txt
+            diagnostics/window.png
+            diagnostics/openbox.log
+            diagnostics/desktop.log
+          if-no-files-found: warn
+          retention-days: 7
