@@ -1,0 +1,82 @@
+name: Ubuntu Desktop baseline
+
+on:
+  push:
+    branches:
+      - ubuntu/main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ubuntu-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Ubuntu 24.04 x64 unsigned AppImage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential python3 pkg-config libfuse2t64 libgtk-3-0t64 libnss3 libasound2t64 libgbm1
+          npm install --global "$(node -p "require('./package.json').packageManager")"
+          node --version
+          pnpm --version
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Package desktop (local unsigned)
+        run: |
+          set -o pipefail
+          pnpm run package:desktop:linux:x64:local 2>&1 | tee ubuntu-desktop-build.log
+
+      - name: Verify AppImage output and checksum
+        run: |
+          out=apps/desktop/.desktop-build/targets/linux-x64/unsigned-artifacts
+          shopt -s nullglob
+          files=("$out"/*.AppImage)
+          if (( ${#files[@]} == 0 )); then
+            echo "::error::No AppImage produced"
+            exit 1
+          fi
+          cd "$out"
+          sha256sum -- *.AppImage > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload unsigned test artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-24.04-x64-unsigned
+          path: |
+            apps/desktop/.desktop-build/targets/linux-x64/unsigned-artifacts/*.AppImage
+            apps/desktop/.desktop-build/targets/linux-x64/unsigned-artifacts/SHA256SUMS
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-24.04-x64-build-log
+          path: ubuntu-desktop-build.log
+          if-no-files-found: ignore
+          retention-days: 7
