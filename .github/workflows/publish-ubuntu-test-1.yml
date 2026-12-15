@@ -1,0 +1,92 @@
+name: Publish Ubuntu test 1
+
+on:
+  push:
+    branches:
+      - release/ubuntu-test
+    paths:
+      - .github/workflows/publish-ubuntu-test-1.yml
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: ubuntu-test-release-1
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'yukaichao-ai/deepseek-harness'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v0.3.0-rc.2-ubuntu-test.1
+      BUILD_SHA: 5c3100c4ceaf89acdef4de58ec5e954be92b7c82
+    steps:
+      - name: Verify successful build and GUI runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          for run in 49444790894 49457821143; do
+            test "$(gh api "repos/$GH_REPO/actions/runs/$run" --jq .conclusion)" = success
+          done
+          test "$(gh api "repos/$GH_REPO/actions/runs/49444790894" --jq .head_sha)" = "$BUILD_SHA"
+          test "$(gh api "repos/$GH_REPO/actions/runs/49457821143" --jq .head_sha)" = abe19996477d20c8ff7b3ad64c606667e4be3a6f
+
+      - name: Download previously tested build
+        uses: actions/download-artifact@v4
+        with:
+          name: ubuntu-24.04-x64-unsigned
+          run-id: '49444790894'
+          github-token: ${{ github.token }}
+          path: dist
+
+      - name: Verify original AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS
+          test -s deepseek-harness-0.3.0-rc.2-linux-x86_64-unsigned.AppImage
+          file -- *.AppImage
+
+      - name: Publish prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<'NOTES'
+          ## Ubuntu community test build 1 / Ubuntu 社区测试版 1
+
+          Unofficial, unsigned pre-release based on upstream DeepSeek Harness 0.3.0-rc.2.
+          This is the exact AppImage from the successful baseline build, not a rebuild.
+
+          非官方、无签名测试版本，仅供 Ubuntu x86_64 兼容性测试。
+
+          ### Verified / 已验证
+          - Ubuntu 24.04.5 x64; Node.js 24.22.3; pnpm 11.28.5.
+          - Native modules, Host startup, web frontend, plugin installation/removal and Office runtime smoke tests.
+          - AppImage SHA256 verification and X11 virtual-display GUI startup (visible for at least 10 seconds).
+          - [Baseline build](https://github.com/yukaichao-ai/deepseek-harness/actions/runs/49444790894)
+          - [GUI smoke test](https://github.com/yukaichao-ai/deepseek-harness/actions/runs/49457821143)
+
+          ### Install / 试用
+          Download the AppImage and SHA256SUMS into the same directory.
+          ```bash
+          sha256sum -c SHA256SUMS
+          chmod +x deepseek-harness-0.3.0-rc.2-linux-x86_64-unsigned.AppImage
+          ./deepseek-harness-0.3.0-rc.2-linux-x86_64-unsigned.AppImage
+          ```
+
+          ### Limitations / 限制
+          - GUI test used AppImage extraction mode and a virtual X11 display; native FUSE mounting, Wayland and GPU compatibility on physical hardware are not verified.
+          - Real account login, live model inference, upgrades, and other Ubuntu versions have not been validated.
+          - No DEB, ARM64 or community auto-update channel yet. Do not disable Electron sandboxing to work around startup issues.
+          - Not an official DeepSeek release. No upstream source changes.
+          NOTES
+          gh release create "$TAG" dist/deepseek-harness-0.3.0-rc.2-linux-x86_64-unsigned.AppImage dist/SHA256SUMS \
+            --target "$BUILD_SHA" --prerelease --latest=false \
+            --title "Ubuntu x64 Test 1 — 0.3.0-rc.2" --notes-file release-notes.md
+          gh release view "$TAG" --json url,isDraft,isPrerelease,tagName,assets
